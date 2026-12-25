@@ -25,11 +25,15 @@ use MikoPBX\AdminCabinet\Providers\AssetProvider;
 use MikoPBX\Common\Models\LanInterfaces;
 use Modules\ModuleGetSsl\App\Forms\ModuleGetSslForm;
 use Modules\ModuleGetSsl\Lib\DnsProviderRegistry;
+use Modules\ModuleGetSsl\Lib\CertificateIdentifierException;
 use Modules\ModuleGetSsl\Lib\CertificateIdentifierPolicy;
 use Modules\ModuleGetSsl\Models\ModuleGetSsl;
 
 class ModuleGetSslController extends BaseController
 {
+    // DNS lookups block the page, so only the first domains are used to suggest a public IP
+    private const MAX_DOMAINS_TO_RESOLVE = 2;
+
     private $moduleUniqueID = 'ModuleGetSsl';
 
     /**
@@ -68,25 +72,9 @@ class ModuleGetSslController extends BaseController
             $settings->domainName = $interfaceSettings['exthostname'] ?? '';
         }
 
-        $resolvedIps = [];
-        $domainName = trim((string)($settings->domainName ?? ''));
-        if ($domainName !== '' && !CertificateIdentifierPolicy::isIpAddress($domainName)) {
-            $resolvedV4 = gethostbynamel($domainName);
-            if (is_array($resolvedV4)) {
-                $resolvedIps = array_merge($resolvedIps, $resolvedV4);
-            }
-            $resolvedV6 = dns_get_record($domainName, DNS_AAAA);
-            if (is_array($resolvedV6)) {
-                foreach ($resolvedV6 as $record) {
-                    if (!empty($record['ipv6'])) {
-                        $resolvedIps[] = $record['ipv6'];
-                    }
-                }
-            }
-        }
-        $suggestedPublicIp = CertificateIdentifierPolicy::selectSuggestedPublicIp(
+        $suggestedPublicIp = $this->suggestPublicIp(
             (string)($interfaceSettings['extipaddr'] ?? ''),
-            $resolvedIps
+            (string)($settings->domainName ?? '')
         );
 
         $dnsProviderOptions = DnsProviderRegistry::getProviderSelectOptions();
@@ -95,6 +83,31 @@ class ModuleGetSslController extends BaseController
         ]);
         $this->view->dnsProvidersJson = json_encode(DnsProviderRegistry::getProviders());
         $this->view->suggestedPublicIpJson = json_encode($suggestedPublicIp);
+    }
+
+    /**
+     * Suggests a public IP from the network settings or, if there is none, from DNS.
+     */
+    private function suggestPublicIp(string $externalIp, string $domainNames): string
+    {
+        $suggested = CertificateIdentifierPolicy::selectSuggestedPublicIp($externalIp, []);
+        $domains = array_filter(
+            CertificateIdentifierPolicy::parseList($domainNames),
+            static function (string $name): bool {
+                return $name[0] !== '*' && CertificateIdentifierPolicy::isValidDomain($name);
+            }
+        );
+        foreach (array_slice($domains, 0, self::MAX_DOMAINS_TO_RESOLVE) as $domain) {
+            if ($suggested !== '') {
+                break;
+            }
+            $resolvedIps = gethostbynamel($domain) ?: [];
+            foreach (dns_get_record($domain, DNS_AAAA) ?: [] as $record) {
+                $resolvedIps[] = $record['ipv6'] ?? '';
+            }
+            $suggested = CertificateIdentifierPolicy::selectSuggestedPublicIp('', $resolvedIps);
+        }
+        return $suggested;
     }
 
     /**
@@ -119,8 +132,9 @@ class ModuleGetSslController extends BaseController
                 case 'includeIpAddress':
                     $record->$key = ($newVal === 'on') ? '1' : '0';
                     break;
+                case 'domainName':
                 case 'publicIpAddress':
-                    $record->$key = CertificateIdentifierPolicy::normalizeIpAddress($newVal);
+                    $record->$key = CertificateIdentifierPolicy::formatList($newVal);
                     break;
                 case 'dnsCredentials':
                     // Store raw base64-encoded JSON as-is from the frontend
@@ -138,8 +152,12 @@ class ModuleGetSslController extends BaseController
                 $record->challengeType = 'http';
                 $record->autoUpdate = '1';
             }
-        } catch (\InvalidArgumentException $e) {
-            $this->flash->error($this->translation->_('module_getssl_PublicIpAddressInvalid'));
+        } catch (CertificateIdentifierException $e) {
+            $message = $this->translation->_($e->getMessageKey());
+            if ($e->getValue() !== '') {
+                $message .= ': ' . htmlspecialchars($e->getValue(), ENT_QUOTES);
+            }
+            $this->flash->error($message);
             $this->view->success = false;
             $this->db->rollback();
             return;

@@ -67,24 +67,7 @@ class GetSslConf extends ConfigClass
         switch ($action) {
             case 'GET-CERT':
                 $moduleMain = new GetSslMain($asyncChannelId);
-                $usePort80 = !$moduleMain->isDns01();
-                $portManager = null;
-                if ($usePort80) {
-                    $portManager = new AcmeHttpPort();
-                    $portManager->openPort();
-                }
-                try {
-                    $moduleMain->prepareAcmeEnvironment();
-                    $res = $moduleMain->startGetCertSsl();
-                    if (!empty($asyncChannelId)) {
-                        $res = $moduleMain->checkResultAsync();
-                    }
-                    // Certificate installation is handled by reloadCmd.php (--reloadcmd)
-                } finally {
-                    if ($portManager !== null) {
-                        $portManager->closePort();
-                    }
-                }
+                $res = $moduleMain->requestCertificate();
                 break;
             case 'CHECK-RESULT':
                 $moduleMain = new GetSslMain($asyncChannelId);
@@ -109,6 +92,7 @@ class GetSslConf extends ConfigClass
         AcmeHttpPort::cleanupStale();
         $moduleMain = new GetSslMain();
         $moduleMain->prepareAcmeEnvironment();
+        $moduleMain->installPendingCertificate();
     }
 
     /**

@@ -10,6 +10,7 @@
     <div class="field disability">
         <label>{{ t._('module_getssl_DomainNameLabel') }}</label>
             {{ form.render('domainName') }}
+        <small>{{ t._('module_getssl_DomainNameListHint') }}</small>
         <div class="ui warning message" id="ip-address-certificate-warning" style="display:none">
             <p>{{ t._('module_getssl_IpAddressCertificateWarning') }}</p>
         </div>
@@ -25,7 +26,8 @@
     <div class="field disability" id="public-ip-address-settings" style="display:none">
         <label>{{ t._('module_getssl_PublicIpAddressLabel') }}</label>
         {{ form.render('publicIpAddress') }}
-        <div class="ui warning message">
+        <small>{{ t._('module_getssl_PublicIpAddressListHint') }}</small>
+        <div class="ui warning message" style="display:block">
             <p>{{ t._('module_getssl_DomainAndIpCertificateWarning') }}</p>
         </div>
     </div>
@@ -38,6 +40,9 @@
     <div class="field disability" id="http-challenge-info">
         <div class="ui info message">
             <p>{{ t._('module_getssl_HttpChallengeInfo') }}</p>
+        </div>
+        <div class="ui warning message" id="multiple-domains-http-warning" style="display:none">
+            <p>{{ t._('module_getssl_MultipleDomainsHttpWarning') }}</p>
         </div>
     </div>
 

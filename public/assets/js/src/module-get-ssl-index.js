@@ -29,6 +29,7 @@ const ModuleGetSsl = {
 	$dnsCredentialsFields: $('#dns-credentials-fields'),
 	$dnsCredentialsInput: $('input[name="dnsCredentials"]'),
 	$ipAddressWarning: $('#ip-address-certificate-warning'),
+	$multipleDomainsWarning: $('#multiple-domains-http-warning'),
 
 	// Validation rules for the form
 	validateRules: {
@@ -77,6 +78,15 @@ const ModuleGetSsl = {
 	},
 
 	/**
+	 * Split a list of domains or IP addresses the same way the server does.
+	 * @param {string} value
+	 * @returns {string[]}
+	 */
+	parseIdentifiers(value) {
+		return String(value || '').split(/[\s,;]+/).filter(item => item !== '');
+	},
+
+	/**
 	 * Check whether a value is a valid IPv4 or IPv6 address.
 	 * @param {string} value
 	 * @returns {boolean}
@@ -106,9 +116,9 @@ const ModuleGetSsl = {
 	/** Return true only for a publicly routable IPv4 or IPv6 address. */
 	isPublicIpAddress(value) {
 		if (!this.isIpAddress(value)) return false;
-		const address = String(value || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+		const address = String(value || '').trim().replace(/^\[|\]$/g, '');
 		const ipv4Parts = address.split('.').map(Number);
-		if (ipv4Parts.length === 4) {
+		if (ipv4Parts.length === 4 && !address.includes(':')) {
 			const [a, b, c] = ipv4Parts;
 			return !(a === 0 || a === 10 || a === 127 || a >= 224
 				|| (a === 100 && b >= 64 && b <= 127)
@@ -120,14 +130,21 @@ const ModuleGetSsl = {
 				|| (a === 198 && b === 51 && c === 100)
 				|| (a === 203 && b === 0 && c === 113));
 		}
-		return !(address === '::' || address === '::1'
-			|| address.startsWith('fc') || address.startsWith('fd')
-			|| /^fe[89ab]/.test(address) || address.startsWith('2001:db8:'));
+
+		// URL returns the canonical form, so different notations of one address are treated equally
+		const canonical = new URL(`http://[${address}]/`).hostname.slice(1, -1);
+		if (canonical.startsWith('::')) return false;
+		const [first, second] = canonical.split(':').map(part => parseInt(part || '0', 16));
+		return !((first >= 0xfc00 && first <= 0xfdff) // fc00::/7
+			|| first >= 0xfe80 // fe80::/10, fec0::/10, ff00::/8
+			|| (first === 0x100 && /^100::[^:]*(:[^:]*){0,3}$/.test(canonical)) // 100::/64
+			|| (first === 0x2001 && second === 0xdb8) // 2001:db8::/32
+			|| (first === 0x3fff && second <= 0xfff)); // 3fff::/20
 	},
 
 	/** Update warning visibility when the configured address changes. */
 	updateIpAddressWarning() {
-		if (this.isIpAddress(this.$domainName.val())) {
+		if (this.parseIdentifiers(this.$domainName.val()).some(item => this.isIpAddress(item))) {
 			this.$ipAddressWarning.show();
 		} else {
 			this.$ipAddressWarning.hide();
@@ -142,9 +159,9 @@ const ModuleGetSsl = {
 
 	/** Apply visibility and compatibility rules for domain/IP certificate identifiers. */
 	updateCertificateIdentifierControls() {
-		const primary = String(this.$domainName.val() || '').trim();
-		const primaryIsIp = this.isIpAddress(primary);
-		const canIncludeIp = primary !== '' && !primaryIsIp;
+		const primary = this.parseIdentifiers(this.$domainName.val());
+		const primaryIsIp = primary.some(item => this.isIpAddress(item));
+		const canIncludeIp = primary.length > 0 && !primaryIsIp;
 		if (primaryIsIp && this.$includeIpAddress.is(':checked')) {
 			this.$includeIpAddress.prop('checked', false);
 			this.$includeIpAddressCheckbox.checkbox('uncheck');
@@ -158,15 +175,25 @@ const ModuleGetSsl = {
 		this.$includeIpAddressField.toggle(canIncludeIp);
 		this.$publicIpAddressSettings.toggle(includeIp);
 
+		// Semantic UI dropdown has no action to disable it
+		this.$challengeType.closest('.ui.dropdown').toggleClass('disabled', primaryIsIp || includeIp);
 		if (primaryIsIp || includeIp) {
-			this.$challengeType.dropdown('set selected', 'http').dropdown('set disabled');
+			this.$challengeType.dropdown('set selected', 'http');
 			this.$autoUpdate.prop('checked', true).prop('disabled', true);
 			this.$autoUpdateCheckbox.checkbox('check').checkbox('set disabled');
 		} else {
-			this.$challengeType.dropdown('set enabled');
 			this.$autoUpdate.prop('disabled', false);
 			this.$autoUpdateCheckbox.checkbox('set enabled');
 		}
+		this.updateMultipleDomainsWarning();
+	},
+
+	/** Warn that HTTP-01 needs every domain of the list to be reachable from the internet. */
+	updateMultipleDomainsWarning() {
+		const domains = this.parseIdentifiers(this.$domainName.val())
+			.filter(item => !this.isIpAddress(item));
+		const isHttp = this.$challengeType.dropdown('get value') !== 'dns';
+		this.$multipleDomainsWarning.toggle(isHttp && domains.length > 1);
 	},
 
 	/** Bind changes affecting the requested certificate identifier list. */
@@ -180,9 +207,11 @@ const ModuleGetSsl = {
 
 	/** Validate the optional additional public IP address. */
 	validatePublicIpAddress() {
-		const primaryIsIp = this.isIpAddress(this.$domainName.val());
+		const primaryIsIp = this.parseIdentifiers(this.$domainName.val())
+			.some(item => this.isIpAddress(item));
 		if (primaryIsIp || !this.$includeIpAddress.is(':checked')) return true;
-		if (this.isPublicIpAddress(this.$publicIpAddress.val())) return true;
+		const addresses = this.parseIdentifiers(this.$publicIpAddress.val());
+		if (addresses.length > 0 && addresses.every(item => this.isPublicIpAddress(item))) return true;
 		UserMessage.showError(globalTranslate.module_getssl_PublicIpAddressInvalid);
 		this.$publicIpAddress.closest('.field').addClass('error');
 		return false;
@@ -205,6 +234,7 @@ const ModuleGetSsl = {
 			ModuleGetSsl.$httpChallengeInfo.show();
 			ModuleGetSsl.$dnsSettingsBlock.hide();
 		}
+		ModuleGetSsl.updateMultipleDomainsWarning();
 	},
 
 	/**

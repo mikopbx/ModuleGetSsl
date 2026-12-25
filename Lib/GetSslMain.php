@@ -45,6 +45,9 @@ class GetSslMain extends Injectable
     public const ACME_SH_BIN = '/usr/bin/acme.sh';
     public const GET_SSL_BIN = '/usr/bin/getssl';
     public const NS_LOOKUP_BIN = '/usr/bin/nslookup';
+    private const ACME_HUNG_SECONDS = 3600;
+    // USER_HZ, the unit of process times in /proc, is 100 on all supported platforms
+    private const CLOCK_TICKS = 100;
     private const STAGE_1_GENERATE_CONFIG = 'STAGE_1_GENERATE_CONFIG';
     private const STAGE_2_REQUEST_CERT = 'STAGE_2_REQUEST_CERT';
     private const STAGE_3_PARSE_RESPONSE = 'STAGE_3_PARSE_RESPONSE';
@@ -67,6 +70,7 @@ class GetSslMain extends Injectable
      * @var string Log file path for the module
      */
     private string $logFile;
+    private CertificateStore $certificateStore;
 
     /**
      * Initializes module directories, checks module status and loads settings.
@@ -75,6 +79,7 @@ class GetSslMain extends Injectable
     {
         // Initialize directories used by the module
         $this->dirs = $this->getModuleDirs();
+        $this->certificateStore = new CertificateStore($this->dirs['acmeConfigHome']);
 
         // Initialize Pub/sub nchan channel id to send a response to frontend
         $this->asyncChannelId = $asyncChannelId;
@@ -163,16 +168,6 @@ class GetSslMain extends Injectable
             && !CertificateIdentifierPolicy::requiresHttp01($this->module_settings);
     }
 
-    public function getCertificateIdentifiers(): array
-    {
-        return CertificateIdentifierPolicy::getIdentifiers($this->module_settings);
-    }
-
-    public function hasIpIdentifier(): bool
-    {
-        return CertificateIdentifierPolicy::containsIpAddress($this->module_settings);
-    }
-
     /**
      * Decodes DNS credentials from base64 JSON and builds an env command prefix.
      *
@@ -206,36 +201,177 @@ class GetSslMain extends Injectable
     }
 
     /**
+     * Requests a new certificate: validates settings, opens port 80 when needed and runs acme.sh.
+     *
+     * The certificate is installed by reloadCmd.php, which acme.sh calls after a successful issue.
+     *
+     * @param bool $asynchronously run acme.sh in background and report progress to the browser
+     */
+    public function requestCertificate(bool $asynchronously = true): PBXApiResult
+    {
+        $error = $this->getSettingsError();
+        if ($error !== null) {
+            return $error;
+        }
+        return $this->withHttpChallengePort(function () use ($asynchronously): PBXApiResult {
+            $this->prepareAcmeEnvironment();
+            $result = $this->startGetCertSsl($asynchronously);
+            if ($asynchronously && $this->asyncChannelId !== '') {
+                $result = $this->checkResultAsync();
+            }
+            return $result;
+        });
+    }
+
+    /**
+     * Scheduled renewal. Reissues the certificate when it is missing or does not match the settings.
+     */
+    public function renewCertificate(): void
+    {
+        if ($this->getAcmeProcessPid() !== '') {
+            if ($this->getAcmeProcessAge() < self::ACME_HUNG_SECONDS) {
+                // Do not interfere with a request that is already running or clear its log
+                Util::sysLogMsg(__CLASS__, 'Certificate renewal skipped: acme.sh is already running');
+                return;
+            }
+            Util::sysLogMsg(__CLASS__, 'Terminating a hung acme.sh process');
+            $this->killAcmeProcess();
+        }
+        if ($this->getSettingsError() !== null) {
+            return;
+        }
+
+        $issued = $this->certificateStore->find($this->getPrimaryIdentifier());
+        $identifiers = CertificateIdentifierPolicy::getIdentifiers($this->module_settings);
+        // acme.sh --renew takes the names from its own config, which may be
+        // outdated if the previous request with changed settings has failed.
+        if ($issued !== null
+            && CertificateStore::coversExactly((string)file_get_contents($issued['certPath']), $identifiers)) {
+            $this->withHttpChallengePort(function () use ($issued): PBXApiResult {
+                $this->prepareAcmeEnvironment();
+                return $this->runAcmeRenew($issued['isEcc']);
+            });
+        } elseif ($this->certificateStore->canRetryIssue()) {
+            $this->requestCertificate(false);
+        }
+        $this->installPendingCertificate();
+    }
+
+    /**
+     * Runs acme.sh --renew, which itself skips certificates that are not due yet.
+     *
+     * --cron is not used: it ignores directories without a dot in the name,
+     * i.e. certificates with a primary IPv6 address.
+     */
+    private function runAcmeRenew(bool $isEcc): PBXApiResult
+    {
+        $cmd = self::ACME_SH_BIN
+            . ' --renew'
+            . ' -d ' . escapeshellarg($this->getPrimaryIdentifier())
+            . ($isEcc ? ' --ecc' : '')
+            . ' --days ' . CertificateIdentifierPolicy::getRenewalDays($this->module_settings)
+            . ' --home ' . escapeshellarg($this->dirs['acmeHome'])
+            . ' --config-home ' . escapeshellarg($this->dirs['acmeConfigHome']);
+        if ($this->isDns01()) {
+            $cmd = $this->buildDnsCredentialEnvString() . $cmd;
+        }
+        $shPath = Util::which('sh');
+        $tsWrapper = $this->dirs['binDir'] . '/timestampWrapper.sh';
+        // The exit code is lost in the wrapper, so it says nothing about the renewal itself
+        Processes::mwExec("$shPath $tsWrapper $cmd");
+
+        $result = new PBXApiResult();
+        $result->success = true;
+        return $result;
+    }
+
+    /**
+     * Runs the callback with port 80 opened when HTTP-01 is used.
+     */
+    private function withHttpChallengePort(callable $callback): PBXApiResult
+    {
+        if ($this->isDns01()) {
+            return $callback();
+        }
+        $portManager = new AcmeHttpPort();
+        $opened = $portManager->openPort(
+            CertificateIdentifierPolicy::getIdentifiers($this->module_settings),
+            $this->getRequestTimeout()
+        );
+        if (!$opened) {
+            return $this->reportError($this->translation->_('module_getssl_Port80OpenFailed'));
+        }
+        try {
+            return $callback();
+        } finally {
+            $portManager->closePort();
+        }
+    }
+
+    /**
+     * Returns a failed result when the settings cannot produce a certificate, otherwise null.
+     */
+    private function getSettingsError(): ?PBXApiResult
+    {
+        try {
+            CertificateIdentifierPolicy::getIdentifiers($this->module_settings);
+        } catch (CertificateIdentifierException $e) {
+            $message = $this->translation->_($e->getMessageKey());
+            if ($e->getValue() !== '') {
+                $message .= ': ' . $e->getValue();
+            }
+            return $this->reportError($message);
+        }
+        return null;
+    }
+
+    private function reportError(string $message): PBXApiResult
+    {
+        $this->appendLog($message);
+        $result = new PBXApiResult();
+        // The browser renders messages as HTML
+        $result->messages['error'][] = htmlspecialchars($message, ENT_QUOTES);
+        $this->pushMessageToBrowser(self::STAGE_2_REQUEST_CERT, $result->getResult());
+        return $result;
+    }
+
+    private function getPrimaryIdentifier(): string
+    {
+        return CertificateIdentifierPolicy::getPrimaryIdentifier($this->module_settings);
+    }
+
+    private function getRequestTimeout(): int
+    {
+        return CertificateIdentifierPolicy::getRequestTimeout($this->module_settings, $this->isDns01());
+    }
+
+    /**
      * Initiates the certificate request process, checks the result, and updates the browser with the final stage.
      *
      * @return PBXApiResult Object containing the result of the certificate request process.
      */
-    public function checkResultAsync(): PBXApiResult
+    private function checkResultAsync(): PBXApiResult
     {
-        $result = new PBXApiResult();
-        // For DNS-01, use longer timeout (DNS propagation takes time)
-        $timeout = $this->isDns01() ? 300 : 120;
-        $interval = 1;
-        $elapsedTime = 0;
-
-        // Loop while the process exists or until the timeout is reached
-        while ($elapsedTime < $timeout) {
-            $pid = $this->getAcmeProcessPid();
-            if (empty($pid)) {
-                break;
+        $deadline = time() + $this->getRequestTimeout();
+        while ($this->getAcmeProcessPid() !== '') {
+            if (time() >= $deadline) {
+                $result = new PBXApiResult();
+                // acme.sh keeps polling DNS records in background and installs the certificate itself
+                $result->messages['error'][] = $this->translation->_(
+                    $this->isDns01()
+                        ? 'module_getssl_RequestContinuesInBackground'
+                        : 'module_getssl_GetSSLProcessingTimeout'
+                );
+                $this->pushMessageToBrowser(self::STAGE_3_PARSE_RESPONSE, $result->getResult());
+                return $result;
             }
-            $result = $this->checkResult();
-            sleep($interval);
-            $elapsedTime += $interval;
+            $this->checkResult();
+            sleep(1);
         }
 
-        if ($elapsedTime >= $timeout) {
-            $result->messages['error'][] = $this->translation->_('module_getssl_GetSSLProcessingTimeout');
-            $result->success = false;
-            $this->pushMessageToBrowser(self::STAGE_3_PARSE_RESPONSE, $result->getResult());
-        } else {
-            $this->pushMessageToBrowser(self::STAGE_4_FINAL_RESULT, $result->getResult());
-        }
+        // Read the log once more to include the lines written right before the process exit
+        $result = $this->checkResult();
+        $this->pushMessageToBrowser(self::STAGE_4_FINAL_RESULT, $result->getResult());
         return $result;
     }
 
@@ -252,6 +388,36 @@ class GetSslMain extends Injectable
         // Fallback: check legacy getssl
         $getSsl = $this->dirs['getSslPath'];
         return Processes::getPidOfProcess($getSsl);
+    }
+
+    /**
+     * Terminates running ACME clients with their wrappers.
+     *
+     * killall does not find acme.sh, because the process is named after its interpreter.
+     */
+    private function killAcmeProcess(): void
+    {
+        foreach (array_filter(explode(' ', $this->getAcmeProcessPid())) as $pid) {
+            posix_kill((int)$pid, 15);
+        }
+    }
+
+    /**
+     * Returns the age in seconds of the oldest running ACME process.
+     */
+    private function getAcmeProcessAge(): int
+    {
+        $uptime = (float)@file_get_contents('/proc/uptime');
+        $age = 0;
+        foreach (array_filter(explode(' ', $this->getAcmeProcessPid())) as $pid) {
+            $stat = (string)@file_get_contents("/proc/$pid/stat");
+            // The process name may contain spaces, so count the fields after it; starttime is the 22nd one
+            $fields = explode(' ', (string)substr($stat, (int)strrpos($stat, ')') + 2));
+            if (isset($fields[19])) {
+                $age = max($age, (int)($uptime - (int)$fields[19] / self::CLOCK_TICKS));
+            }
+        }
+        return $age;
     }
 
     /**
@@ -348,22 +514,12 @@ class GetSslMain extends Injectable
      *
      * @return PBXApiResult The result of the certificate generation process.
      */
-    public function startGetCertSsl(bool $asynchronously = true): PBXApiResult
+    private function startGetCertSsl(bool $asynchronously): PBXApiResult
     {
         $result = new PBXApiResult();
-        $extHostname = $this->module_settings['domainName'];
-        if (empty($extHostname)) {
-            $result->messages = ['error' => $this->translation->_('module_getssl_DomainNameEmpty')];
-            $result->success = false;
-            $this->pushMessageToBrowser(self::STAGE_2_REQUEST_CERT, $result->getResult());
-            return $result;
-        }
+        $this->certificateStore->markIssueAttempt();
 
-        // Kill any running acme process
-        $pid = $this->getAcmeProcessPid();
-        if (!empty($pid)) {
-            Processes::killByName('acme.sh');
-        }
+        $this->killAcmeProcess();
 
         $acmeHome = $this->dirs['acmeHome'];
         $acmeConfigHome = $this->dirs['acmeConfigHome'];
@@ -446,105 +602,79 @@ class GetSslMain extends Injectable
      */
     public function run(): void
     {
-        $certPath = $this->getCertPath();
-        $privateKeyPath = $this->getPrivateKeyPath();
-        if ($certPath !== '' && $privateKeyPath !== ''
-            && file_exists($privateKeyPath) && file_exists($certPath)) {
-            $this->updateKey('WEBHTTPSPublicKey', $certPath);
-            $this->updateKey('WEBHTTPSPrivateKey', $privateKeyPath);
-            $this->appendLog('SSL certificate installed into PbxSettings');
-        } else {
+        $issued = $this->certificateStore->find($this->getPrimaryIdentifier());
+        if ($issued === null) {
             $this->appendLog('Certificate files not found, skipping PbxSettings update');
+            return;
         }
+        $this->installCertificate(
+            (string)file_get_contents($issued['certPath']),
+            (string)file_get_contents($issued['keyPath'])
+        );
     }
 
     /**
-     * Returns true when acme.sh has a renewal config for the configured domain.
-     * Presence of the .conf file is required — acme.sh creates it only after a
-     * successful --issue, so it reliably distinguishes a leftover cert (from a
-     * legacy getssl migration) from a domain that acme.sh actually manages.
+     * Installs a certificate that was issued earlier but never reached PbxSettings.
      */
-    public function hasAcmeDomain(): bool
+    public function installPendingCertificate(): void
     {
-        $domain = $this->module_settings['domainName'] ?? '';
-        if ($domain === '') {
-            return false;
+        $issued = $this->certificateStore->find($this->getPrimaryIdentifier());
+        if ($issued === null) {
+            return;
         }
-        $configHome = $this->dirs['acmeConfigHome'];
-        return is_file("$configHome/{$domain}_ecc/{$domain}.conf")
-            || is_file("$configHome/{$domain}/{$domain}.conf");
+        $certificate = (string)file_get_contents($issued['certPath']);
+        $privateKey = (string)file_get_contents($issued['keyPath']);
+        $names = CertificateIdentifierPolicy::parseList((string)($this->module_settings['domainName'] ?? ''));
+        if (CertificateStore::isUsablePair($certificate, $privateKey)
+            && $this->certificateStore->isPending($certificate, count($names) > 1)) {
+            $this->installCertificate($certificate, $privateKey);
+        }
     }
 
-    /**
-     * Returns the path to the SSL certificate issued by acme.sh,
-     * or an empty string if no acme.sh-issued certificate is present.
-     */
-    private function getCertPath(): string
+    private function installCertificate(string $certificate, string $privateKey): void
     {
-        $domain = $this->module_settings['domainName'] ?? '';
-        if ($domain === '') {
-            return '';
+        if (!CertificateStore::isUsablePair($certificate, $privateKey)) {
+            $this->appendLog('Certificate is expired or does not match its private key, skipping PbxSettings update');
+            return;
         }
-        $configHome = $this->dirs['acmeConfigHome'];
-        // ECDSA is the acme.sh default
-        $eccPath = "$configHome/{$domain}_ecc/fullchain.cer";
-        if (file_exists($eccPath)) {
-            return $eccPath;
+        $certificateSaved = $this->updateKey('WEBHTTPSPublicKey', $certificate);
+        $keySaved = $this->updateKey('WEBHTTPSPrivateKey', $privateKey);
+        if (!$certificateSaved || !$keySaved) {
+            // Not marked as installed, so the next cron run or PBX start tries again
+            $this->appendLog('Could not save the SSL certificate into PbxSettings');
+            return;
         }
-        $rsaPath = "$configHome/{$domain}/fullchain.cer";
-        if (file_exists($rsaPath)) {
-            return $rsaPath;
-        }
-        return '';
-    }
-
-    /**
-     * Returns the path to the acme.sh-issued private key,
-     * or an empty string if no acme.sh-issued key is present.
-     */
-    private function getPrivateKeyPath(): string
-    {
-        $domain = $this->module_settings['domainName'] ?? '';
-        if ($domain === '') {
-            return '';
-        }
-        $configHome = $this->dirs['acmeConfigHome'];
-        $eccPath = "$configHome/{$domain}_ecc/{$domain}.key";
-        if (file_exists($eccPath)) {
-            return $eccPath;
-        }
-        $rsaPath = "$configHome/{$domain}/{$domain}.key";
-        if (file_exists($rsaPath)) {
-            return $rsaPath;
-        }
-        return '';
+        $this->certificateStore->markInstalled($certificate);
+        $this->appendLog('SSL certificate installed into PbxSettings');
     }
 
     /**
      * Updates SSL key information in the system settings.
      *
      * @param string $name The name of the key setting.
-     * @param string $path The path to the key file.
+     * @param string $key The PEM content to store.
+     * @return bool Whether the database contains the key now.
      */
-    private function updateKey(string $name, string $path): void
+    private function updateKey(string $name, string $key): bool
     {
-        $key = file_get_contents($path);
-        $oldPubKey = PbxSettings::getValueByKey($name);
-
-        if ($key !== $oldPubKey) {
-            $filter = ['key=:key:', 'bind' => ['key' => $name]];
-            $dbRec = PbxSettings::findFirst($filter) ?? new PbxSettings();
-            $dbRec->key = $name;
-            $dbRec->value = $key;
-            try {
-                $dbRec->save();
-            } catch (\Throwable $e) {
-                // afterSave triggers an event-bus publish that races nginx reload
-                // when called from acme.sh --reloadcmd. The DB write itself has
-                // already succeeded; swallow the noisy nchan failure.
-                $this->appendLog('updateKey ' . $name . ': ' . $e->getMessage());
-            }
+        $filter = ['key=:key:', 'bind' => ['key' => $name]];
+        // Read the database, not the settings cache, which may be outdated after a failed save
+        $dbRec = PbxSettings::findFirst($filter) ?: new PbxSettings();
+        if ($dbRec->value === $key) {
+            return true;
         }
+        $dbRec->key = $name;
+        $dbRec->value = $key;
+        try {
+            $dbRec->save();
+        } catch (\Throwable $e) {
+            // afterSave triggers an event-bus publish that races nginx reload
+            // when called from acme.sh --reloadcmd. The DB write itself has
+            // usually succeeded, which is checked below.
+            $this->appendLog('updateKey ' . $name . ': ' . $e->getMessage());
+        }
+        $saved = PbxSettings::findFirst($filter);
+        return $saved && $saved->value === $key;
     }
 
     /**

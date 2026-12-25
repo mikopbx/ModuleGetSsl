@@ -25,7 +25,6 @@ use MikoPBX\Core\System\Directories;
 use MikoPBX\Core\System\Processes;
 use MikoPBX\Core\System\System;
 use MikoPBX\Core\System\Util;
-use Modules\ModuleGetSsl\Models\ModuleGetSsl;
 
 /**
  * Manages temporary port 80 opening for ACME HTTP-01 validation.
@@ -37,7 +36,9 @@ class AcmeHttpPort
 {
     private const LOCK_FILE = '/var/run/custom_modules/ModuleGetSsl/acme_port80.lock';
     private const NGINX_ACME_CONF = '/etc/nginx/mikopbx/modules_servers/ModuleGetSsl_acme80.conf';
-    private const MAX_OPEN_SECONDS = 300;
+    private const MIN_OPEN_SECONDS = 300;
+    private const FIREWALL_TOOLS = ['iptables', 'ip6tables'];
+    private const FIREWALL_RULE = 'INPUT -p tcp --dport 80 -j ACCEPT';
 
     private string $logFile;
 
@@ -51,34 +52,43 @@ class AcmeHttpPort
      * Opens port 80 for ACME HTTP-01 validation.
      *
      * Creates a dedicated nginx server block and adds firewall rules if needed.
+     * If another process holds the port, its ownership is taken over: the previous owner
+     * then leaves the port open, and it is closed when the latest request finishes.
      *
-     * @return bool true on success or if port is already open
+     * @param array $identifiers validated domains and IP addresses
+     * @param int $timeout expected duration of the request in seconds
+     * @return bool false if nginx cannot serve the challenge
      */
-    public function openPort(): bool
+    public function openPort(array $identifiers, int $timeout): bool
     {
-        if ($this->isAlreadyOpen()) {
-            $this->log('Port 80 already open, skipping');
-            return true;
-        }
+        Util::mwMkdir(dirname(self::LOCK_FILE));
+        $lockData = [
+            'pid' => getmypid(),
+            'time' => time(),
+            'maxSeconds' => max(self::MIN_OPEN_SECONDS, $timeout + 60),
+            // Rules added by the previous owner now belong to this request
+            'firewallRules' => $this->getOwnFirewallRules(),
+        ];
+        file_put_contents(self::LOCK_FILE, json_encode($lockData));
 
-        $lockDir = dirname(self::LOCK_FILE);
-        Util::mwMkdir($lockDir);
-        $lockData = json_encode(['pid' => getmypid(), 'time' => time()]);
-        file_put_contents(self::LOCK_FILE, $lockData);
-
-        $serverNames = $this->getServerNames();
-        if (empty($serverNames)) {
-            unlink(self::LOCK_FILE);
-            $this->log('Port 80 open skipped: domain name is empty');
-            return false;
-        }
-
+        $serverNames = $this->buildServerNames($identifiers);
         $this->createNginxConf($serverNames);
+        if (!$this->isNginxConfValid()) {
+            unlink(self::NGINX_ACME_CONF);
+            // The main web server also serves /.well-known, so it is enough when it listens on port 80
+            if (PbxSettings::getValueByKey('WEBPort') !== '80') {
+                // Also removes the rules of a previous owner whose port was taken over
+                $this->forceClosePort();
+                $this->log("Port 80 open failed: nginx rejected the configuration for $serverNames");
+                return false;
+            }
+        }
         $this->reloadNginx();
 
         $firewallManaged = $this->isFirewallManaged();
         if ($firewallManaged) {
-            $this->addFirewallRules();
+            $lockData['firewallRules'] = $this->addFirewallRules($lockData['firewallRules']);
+            file_put_contents(self::LOCK_FILE, json_encode($lockData));
             $this->log("Port 80 opened for $serverNames (nginx + iptables)");
         } else {
             $this->log("Port 80 opened for $serverNames (nginx only, firewall not managed)");
@@ -90,9 +100,20 @@ class AcmeHttpPort
     /**
      * Closes port 80 after ACME validation completes.
      *
-     * Removes the nginx config, reloads nginx, removes firewall rules, and cleans up the lock file.
+     * Does nothing when another process has taken the port over.
      */
     public function closePort(): void
+    {
+        $lockData = self::readLock();
+        if (($lockData['pid'] ?? 0) === getmypid()) {
+            $this->forceClosePort();
+        }
+    }
+
+    /**
+     * Removes the nginx config, reloads nginx, removes firewall rules, and cleans up the lock file.
+     */
+    private function forceClosePort(): void
     {
         if (file_exists(self::NGINX_ACME_CONF)) {
             unlink(self::NGINX_ACME_CONF);
@@ -107,6 +128,15 @@ class AcmeHttpPort
         $this->log('Port 80 closed');
     }
 
+    private static function readLock(): ?array
+    {
+        if (!file_exists(self::LOCK_FILE)) {
+            return null;
+        }
+        $lockData = json_decode((string)file_get_contents(self::LOCK_FILE), true);
+        return is_array($lockData) ? $lockData : null;
+    }
+
     /**
      * Cleans up stale port 80 state from a previous crash or timeout.
      */
@@ -116,12 +146,11 @@ class AcmeHttpPort
             return;
         }
 
-        $lockContent = file_get_contents(self::LOCK_FILE);
-        $lockData = json_decode($lockContent, true);
-        if (!is_array($lockData)) {
+        $lockData = self::readLock();
+        if ($lockData === null) {
             // Corrupted lock file, clean up
             $instance = new self();
-            $instance->closePort();
+            $instance->forceClosePort();
             Util::sysLogMsg(__CLASS__, 'Cleaned up corrupted ACME port 80 lock file');
             return;
         }
@@ -131,9 +160,9 @@ class AcmeHttpPort
         $elapsed = time() - $lockTime;
         $pidDead = ($pid > 0) ? !file_exists("/proc/$pid") : true;
 
-        if ($elapsed > self::MAX_OPEN_SECONDS || $pidDead) {
+        if ($elapsed > ($lockData['maxSeconds'] ?? self::MIN_OPEN_SECONDS) || $pidDead) {
             $instance = new self();
-            $instance->closePort();
+            $instance->forceClosePort();
             Util::sysLogMsg(
                 __CLASS__,
                 "Cleaned up stale ACME port 80 (elapsed: {$elapsed}s, pid: $pid, dead: " . ($pidDead ? 'yes' : 'no') . ')'
@@ -142,54 +171,44 @@ class AcmeHttpPort
     }
 
     /**
-     * Checks if port 80 is already open by this module.
+     * Nginx compares an IPv6 server name with the Host header, where it is enclosed in brackets.
      */
-    private function isAlreadyOpen(): bool
+    private function buildServerNames(array $identifiers): string
     {
-        if (!file_exists(self::LOCK_FILE)) {
-            return false;
+        $names = [];
+        foreach ($identifiers as $identifier) {
+            $names[] = strpos($identifier, ':') === false ? $identifier : "[$identifier]";
         }
-
-        $lockContent = file_get_contents(self::LOCK_FILE);
-        $lockData = json_decode($lockContent, true);
-        if (!is_array($lockData)) {
-            return false;
-        }
-
-        $pid = $lockData['pid'] ?? 0;
-        if ($pid > 0 && file_exists("/proc/$pid")) {
-            return true;
-        }
-
-        return false;
+        return implode(' ', $names);
     }
 
-    private function getServerNames(): string
+    private function isNginxConfValid(): bool
     {
-        $settings = ModuleGetSsl::findFirst();
-        if ($settings === null) {
-            return '';
+        $nginxPath = Util::which('nginx');
+        $output = [];
+        if (Processes::mwExec("$nginxPath -t", $output) === 0) {
+            return true;
         }
-        try {
-            return implode(' ', CertificateIdentifierPolicy::getIdentifiers($settings->toArray()));
-        } catch (\InvalidArgumentException $e) {
-            return $settings->domainName ?? '';
-        }
+        $this->log('nginx -t: ' . implode(PHP_EOL, $output));
+        return false;
     }
 
     /**
      * Creates a dedicated nginx server block for ACME validation on port 80.
      */
-    private function createNginxConf(string $domainName): void
+    private function createNginxConf(string $serverNames): void
     {
         $confDir = dirname(self::NGINX_ACME_CONF);
         Util::mwMkdir($confDir);
 
+        // Listening on [::] fails when IPv6 is disabled in the kernel
+        $listenIpv6 = file_exists('/proc/net/if_inet6') ? 'listen [::]:80;' : '';
+
         $conf = <<<NGINX
 server {
     listen 80;
-    listen [::]:80;
-    server_name $domainName;
+    $listenIpv6
+    server_name $serverNames;
 
     location /.well-known/acme-challenge/ {
         root /usr/www/sites;
@@ -215,35 +234,49 @@ NGINX;
     }
 
     /**
-     * Adds iptables rules to allow traffic on port 80.
+     * Returns the tools whose port 80 rule was added by this module.
      */
-    private function addFirewallRules(): void
+    private function getOwnFirewallRules(): array
     {
-        if (!$this->isFirewallManaged()) {
-            return;
+        if (!file_exists(self::LOCK_FILE)) {
+            return [];
         }
-
-        $iptablesPath = Util::which('iptables');
-        Processes::mwExec("$iptablesPath -I INPUT -p tcp --dport 80 -j ACCEPT");
-
-        $ip6tablesPath = Util::which('ip6tables');
-        Processes::mwExec("$ip6tablesPath -I INPUT -p tcp --dport 80 -j ACCEPT");
+        // Earlier versions did not record the rules, but always added both of them
+        return self::readLock()['firewallRules'] ?? self::FIREWALL_TOOLS;
     }
 
     /**
-     * Removes iptables rules for port 80.
+     * Adds iptables rules to allow traffic on port 80.
+     *
+     * An identical rule created by the administrator is left alone: it must survive closing the port.
+     *
+     * @param array $ownRules tools whose rule already belongs to this module
+     * @return array tools whose rule belongs to this module now
+     */
+    private function addFirewallRules(array $ownRules): array
+    {
+        foreach (self::FIREWALL_TOOLS as $tool) {
+            $path = Util::which($tool);
+            if (Processes::mwExec("$path -C " . self::FIREWALL_RULE) === 0) {
+                continue;
+            }
+            Processes::mwExec("$path -I " . self::FIREWALL_RULE);
+            $ownRules[] = $tool;
+        }
+        return array_values(array_unique($ownRules));
+    }
+
+    /**
+     * Removes the port 80 rules added by this module.
      */
     private function removeFirewallRules(): void
     {
         if (!$this->isFirewallManaged()) {
             return;
         }
-
-        $iptablesPath = Util::which('iptables');
-        Processes::mwExec("$iptablesPath -D INPUT -p tcp --dport 80 -j ACCEPT");
-
-        $ip6tablesPath = Util::which('ip6tables');
-        Processes::mwExec("$ip6tablesPath -D INPUT -p tcp --dport 80 -j ACCEPT");
+        foreach ($this->getOwnFirewallRules() as $tool) {
+            Processes::mwExec(Util::which($tool) . ' -D ' . self::FIREWALL_RULE);
+        }
     }
 
     /**

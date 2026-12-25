@@ -19,24 +19,9 @@
  * If not, see <https://www.gnu.org/licenses/>.
  */
 
-use Modules\ModuleGetSsl\Lib\AcmeHttpPort;
 use Modules\ModuleGetSsl\Lib\GetSslMain;
 
 require_once('Globals.php');
 
 $moduleMain = new GetSslMain();
-$usePort80 = !$moduleMain->isDns01();
-
-$portManager = null;
-if ($usePort80) {
-    $portManager = new AcmeHttpPort();
-    $portManager->openPort();
-}
-try {
-    $moduleMain->prepareAcmeEnvironment();
-    $res = $moduleMain->startGetCertSsl(false);
-} finally {
-    if ($portManager !== null) {
-        $portManager->closePort();
-    }
-}
+$moduleMain->requestCertificate(false);

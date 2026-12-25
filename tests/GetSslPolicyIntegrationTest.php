@@ -2,6 +2,7 @@
 
 use Modules\ModuleGetSsl\Lib\CertificateIdentifierPolicy;
 
+require_once __DIR__ . '/../Lib/CertificateIdentifierException.php';
 require_once __DIR__ . '/../Lib/CertificateIdentifierPolicy.php';
 
 function assertContainsText(string $needle, string $haystack, string $message): void
@@ -39,11 +40,20 @@ assertContainsText(" -d 'pbx.example.com'", $domainOnly, 'Domain argument');
 assertNotContainsText('--cert-profile', $domainOnly, 'Domain-only order is not forced short-lived');
 assertNotContainsText('--days', $domainOnly, 'Domain-only order keeps the default renewal interval');
 
-$escaped = CertificateIdentifierPolicy::buildAcmeIdentifierArguments([
-    'domainName' => "pbx'example.com",
-    'includeIpAddress' => 0,
-    'publicIpAddress' => '',
+$list = CertificateIdentifierPolicy::buildAcmeIdentifierArguments([
+    'domainName' => 'pbx.example.com,pbx2.example.com',
 ]);
-assertContainsText(escapeshellarg("pbx'example.com"), $escaped, 'Identifier is escaped independently');
+assertContainsText(" -d 'pbx.example.com' -d 'pbx2.example.com'", $list, 'Every domain has its own argument');
+
+$rejected = false;
+try {
+    CertificateIdentifierPolicy::buildAcmeIdentifierArguments(['domainName' => "pbx'example.com"]);
+} catch (InvalidArgumentException $e) {
+    $rejected = true;
+}
+if (!$rejected) {
+    fwrite(STDERR, "A name with shell metacharacters must be rejected\n");
+    exit(1);
+}
 
 echo "GetSslPolicyIntegrationTest: PASS\n";

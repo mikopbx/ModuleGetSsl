@@ -198,7 +198,10 @@ const moduleGetSSLStatusLoopWorker = {
             }
         } else {
             UserMessage.showMultiString(response.stageDetails.messages);
-            moduleGetSSLStatusLoopWorker.$resultBlock.hide();
+            // On timeout the request may still be running, so keep its log visible
+            if (response.stage !== 'STAGE_3_PARSE_RESPONSE') {
+                moduleGetSSLStatusLoopWorker.$resultBlock.hide();
+            }
             ModuleGetSsl.unlockButton();
         }
     },

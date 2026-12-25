@@ -45,13 +45,13 @@ function loadController() {
 		dropdown(action, value) {
 			if (action === 'get value') return this.value;
 			if (action === 'set selected') this.value = value;
-			if (action === 'set disabled') this.disabled = true;
-			if (action === 'set enabled') this.disabled = false;
+			else if (typeof action === 'string') throw new Error(`Unknown dropdown action: ${action}`);
 			return this;
 		},
 		closest() { return this; },
 		addClass() { return this; },
 		removeClass() { return this; },
+		toggleClass(name, state) { this[name] = Boolean(state); return this; },
 	});
 	const $ = selector => {
 		if (!elements.has(selector)) elements.set(selector, makeElement(selector));
@@ -70,7 +70,7 @@ function loadController() {
 		PbxApi: {},
 		dnsProvidersMeta: [],
 		moduleGetSSLStatusLoopWorker: {},
-		UserMessage: {},
+		UserMessage: { showError() {} },
 		suggestedPublicIp: '178.154.243.193',
 	};
 	vm.createContext(context);
@@ -159,22 +159,71 @@ test('forces HTTP-01 and automatic renewal whenever the requested certificate co
 	assert.equal(autoUpdate.disabled, false);
 });
 
-test('accepts only public addresses in the additional IP field', () => {
+test('classifies public addresses the same way as the server', () => {
 	const { controller } = loadController();
-	assert.equal(controller.isPublicIpAddress('8.8.8.8'), true);
-	assert.equal(controller.isPublicIpAddress('2606:4700:4700::1111'), true);
-	assert.equal(controller.isPublicIpAddress('203.1.1.1'), true);
-	assert.equal(controller.isPublicIpAddress('203.0.1.1'), true);
-	assert.equal(controller.isPublicIpAddress('198.50.1.1'), true);
-	assert.equal(controller.isPublicIpAddress('198.51.1.1'), true);
-	assert.equal(controller.isPublicIpAddress('192.1.1.1'), true);
-	assert.equal(controller.isPublicIpAddress('192.0.1.1'), true);
-	assert.equal(controller.isPublicIpAddress('192.168.1.10'), false);
-	assert.equal(controller.isPublicIpAddress('192.0.2.1'), false);
-	assert.equal(controller.isPublicIpAddress('198.51.100.1'), false);
-	assert.equal(controller.isPublicIpAddress('203.0.113.1'), false);
-	assert.equal(controller.isPublicIpAddress('2001:db8::1'), false);
-	assert.equal(controller.isPublicIpAddress('pbx.example.com'), false);
+	const fixtures = JSON.parse(fs.readFileSync(new URL('./fixtures/ip-addresses.json', import.meta.url), 'utf8'));
+	for (const ip of fixtures.public) assert.equal(controller.isPublicIpAddress(ip), true, ip);
+	for (const ip of fixtures.nonPublic) assert.equal(controller.isPublicIpAddress(ip), false, ip);
+});
+
+test('handles lists of domains and IP addresses in the main field', () => {
+	const { controller, elements } = loadController();
+	const address = elements.get('#domainName');
+	const option = elements.get('#include-ip-address-field');
+	const challenge = elements.get('#challengeType');
+	const cases = [
+		['a.com, b.com', true, false],
+		['a.com;\u00a0b.com', true, false],
+		['8.8.8.8, 8.8.4.4', false, true],
+		['a.com, 8.8.8.8', false, true],
+		[' , ', false, false],
+	];
+	for (const [value, canIncludeIp, forcesHttp] of cases) {
+		challenge.value = 'dns';
+		address.val(value);
+		controller.updateCertificateIdentifierControls();
+		assert.equal(option.visible, canIncludeIp, value);
+		assert.equal(challenge.disabled, forcesHttp, value);
+		assert.equal(challenge.value, forcesHttp ? 'http' : 'dns', value);
+	}
+});
+
+test('validates every additional IP address', () => {
+	const { controller, elements } = loadController();
+	elements.get('#domainName').val('a.com, b.com');
+	elements.get('#includeIpAddress').checked = true;
+	const publicIp = elements.get('#publicIpAddress');
+	const cases = [
+		['8.8.8.8', true],
+		['8.8.8.8, 2606:4700:4700::1111', true],
+		['8.8.8.8, 192.168.1.10', false],
+		['', false],
+	];
+	for (const [value, expected] of cases) {
+		publicIp.val(value);
+		assert.equal(controller.validatePublicIpAddress(), expected, value);
+	}
+});
+
+test('warns about several domains only when HTTP-01 is used', () => {
+	const { controller, elements } = loadController();
+	const address = elements.get('#domainName');
+	const challenge = elements.get('#challengeType');
+	const warning = elements.get('#multiple-domains-http-warning');
+
+	address.val('voip.domain.com, voip.corp.domain.com');
+	challenge.value = 'http';
+	controller.updateCertificateIdentifierControls();
+	assert.equal(warning.visible, true);
+
+	challenge.value = 'dns';
+	controller.onChangeChallengeType('dns');
+	assert.equal(warning.visible, false);
+
+	challenge.value = 'http';
+	address.val('voip.domain.com');
+	controller.updateCertificateIdentifierControls();
+	assert.equal(warning.visible, false);
 });
 
 test('fills an empty additional IP field from the server suggestion when enabled', () => {
