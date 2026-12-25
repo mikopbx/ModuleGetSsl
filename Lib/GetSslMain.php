@@ -243,10 +243,7 @@ class GetSslMain extends Injectable
 
         $issued = $this->certificateStore->find($this->getPrimaryIdentifier());
         $identifiers = CertificateIdentifierPolicy::getIdentifiers($this->module_settings);
-        // acme.sh --renew takes the names from its own config, which may be
-        // outdated if the previous request with changed settings has failed.
-        if ($issued !== null
-            && CertificateStore::coversExactly((string)file_get_contents($issued['certPath']), $identifiers)) {
+        if ($issued !== null && CertificateStore::isRenewable($issued, $identifiers)) {
             $this->withHttpChallengePort(function () use ($issued): PBXApiResult {
                 $this->prepareAcmeEnvironment();
                 return $this->runAcmeRenew($issued['isEcc']);

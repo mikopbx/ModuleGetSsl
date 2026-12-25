@@ -25,7 +25,7 @@ final class CertificateStore
      * acme.sh creates the .conf file before contacting the CA, so only
      * Le_CertCreateTime proves that a certificate was really issued.
      *
-     * @return array|null ['certPath' => string, 'keyPath' => string, 'isEcc' => bool]
+     * @return array|null ['confPath' => string, 'certPath' => string, 'keyPath' => string, 'isEcc' => bool]
      */
     public function find(string $primary): ?array
     {
@@ -40,10 +40,36 @@ final class CertificateStore
             $keyPath = "$dir/$primary.key";
             if (is_file($conf) && is_file($certPath) && is_file($keyPath)
                 && preg_match('/^Le_CertCreateTime=\'?\d+/m', (string)file_get_contents($conf)) === 1) {
-                return ['certPath' => $certPath, 'keyPath' => $keyPath, 'isEcc' => $isEcc];
+                return ['confPath' => $conf, 'certPath' => $certPath, 'keyPath' => $keyPath, 'isEcc' => $isEcc];
             }
         }
         return null;
+    }
+
+    /**
+     * Checks that acme.sh --renew will produce a certificate for exactly the given identifiers.
+     *
+     * Both the certificate and the acme.sh config have to match: acme.sh saves the requested
+     * names before contacting the CA, so after a failed request they differ from the certificate.
+     *
+     * @param array $issued result of find()
+     */
+    public static function isRenewable(array $issued, array $identifiers): bool
+    {
+        $names = [];
+        preg_match_all(
+            '/^Le_(?:Domain|Alt)=\'?([^\'\r\n]*)/m',
+            (string)file_get_contents($issued['confPath']),
+            $matches
+        );
+        foreach ($matches[1] as $value) {
+            // acme.sh writes "no" when there are no additional names
+            if ($value !== 'no') {
+                $names[] = $value;
+            }
+        }
+        return self::normalizeSet($names) === self::normalizeSet($identifiers)
+            && self::coversExactly((string)file_get_contents($issued['certPath']), $identifiers);
     }
 
     /**

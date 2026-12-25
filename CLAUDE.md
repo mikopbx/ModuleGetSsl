@@ -56,7 +56,7 @@ Root namespace `Modules\ModuleGetSsl\` maps to repository root (see `composer.js
 - **`Lib/CertificateIdentifierPolicy.php`** — The only place that turns `domainName`/`publicIpAddress` into a list of identifiers. `getIdentifiers()` is strict and throws `CertificateIdentifierException`; `resolveIdentifiers()`, `getPrimaryIdentifier()` and everything used during cron generation never throw. Never use `domainName` directly as a host or directory name
 - **`Lib/CertificateStore.php`** — Finds acme.sh certificates, compares their SAN with the settings, and keeps `db/acme/module-state.json` (fingerprint of the installed certificate, time of the last issue attempt)
 - **`Lib/GetSslConf.php`** — Module configuration hook (extends `ConfigClass`). Handles REST API routing (`GET-CERT`, `CHECK-RESULT`), cron task registration, and PBX lifecycle events (`onAfterPbxStarted`, `onAfterModuleEnable`)
-- **`Lib/AcmeHttpPort.php`** — Port 80 lifecycle manager. Opens/closes nginx + iptables for ACME HTTP-01 validation. Only the process that owns the lock closes the port; a newer request takes the ownership over. Includes stale lock cleanup (cron watchdog + PBX startup)
+- **`Lib/AcmeHttpPort.php`** — Port 80 lifecycle manager. Opens/closes nginx + iptables for ACME HTTP-01 validation. Only the process that owns the lock closes the port; a newer request takes the ownership over; all of this is serialized with `flock`. Includes stale lock cleanup (cron watchdog + PBX startup)
 - **`Lib/DnsProviderRegistry.php`** — Static registry of 23 popular DNS providers with env variable definitions. Single source of truth for backend (form select options) and frontend (dynamic credential fields). Methods: `getProviders()`, `getProviderById()`, `getProviderSelectOptions()`
 - **`Lib/MikoPBXVersion.php`** — Compatibility layer for Phalcon 4 vs 5 class names. Version cutoff at PBX 2024.2.30
 - **`Models/ModuleGetSsl.php`** — Phalcon ORM model for `m_ModuleGetSsl` table. Fields: `id`, `domainName` (comma-separated list of domains or of public IPs; the first one is primary), `includeIpAddress`, `publicIpAddress` (comma-separated list), `autoUpdate`, `challengeType` ('http'|'dns'), `dnsProvider` (e.g. 'dns_cf'), `dnsCredentials` (base64-encoded JSON)
@@ -74,7 +74,7 @@ Root namespace `Modules\ModuleGetSsl\` maps to repository root (see `composer.js
 
 All scripts bootstrap via `require_once('Globals.php')` which loads the MikoPBX DI container.
 
-- **`cronRenewCert.php`** — Cron entry point: runs `acme.sh --renew` for the primary identifier, or `--issue` (at most once a day) when the certificate is missing or its SAN differs from the settings. `--cron` is not used: it skips certificates with a primary IPv6 address
+- **`cronRenewCert.php`** — Cron entry point: runs `acme.sh --renew` for the primary identifier, or `--issue` (at most once a day) when the certificate is missing or its SAN or the names saved by acme.sh differ from the settings. `--cron` is not used: it skips certificates with a primary IPv6 address
 - **`reloadCmd.php`** — Called by acme.sh `--reloadcmd` after successful cert issuance; installs cert/key into PbxSettings
 - **`reloadCron.php`** — Reloads cron configuration when module settings change
 - **`cleanupPort80.php`** — Cron watchdog (runs every minute): calls `AcmeHttpPort::cleanupStale()`

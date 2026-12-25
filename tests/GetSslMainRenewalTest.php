@@ -237,8 +237,18 @@ namespace {
         openssl_pkey_export($foreignKey ? openssl_pkey_new($options) : $key, $keyPem, null, $options);
         file_put_contents("$dir/fullchain.cer", $pem);
         file_put_contents("$dir/$primary.key", $keyPem);
-        file_put_contents("$dir/$primary.conf", "Le_Domain='$primary'\n" . ($created ? "Le_CertCreateTime='1700000000'\n" : ''));
+        $names = explode(',', preg_replace('/(DNS|IP):/', '', $san));
+        save_acme_names($primary, implode(',', array_diff($names, [$primary])) ?: 'no', $created);
         return $pem;
+    }
+
+    /** acme.sh saves the names before contacting the CA, even if the request then fails. */
+    function save_acme_names(string $primary, string $additional, bool $created = true): void
+    {
+        file_put_contents(
+            $GLOBALS['testRoot'] . "/db/acme/{$primary}_ecc/$primary.conf",
+            "Le_Domain='$primary'\nLe_Alt='$additional'\n" . ($created ? "Le_CertCreateTime='1700000000'\n" : '')
+        );
     }
 
     function installed(): string
@@ -301,6 +311,22 @@ namespace {
     $stateFile = $GLOBALS['testRoot'] . '/db/acme/module-state.json';
     file_put_contents($stateFile, json_encode(['lastIssueAttempt' => time() - 86401]));
     check(strpos(renew(), '--issue') !== false, 'Retry after a day');
+
+    // A name was added, the request failed, then the previous settings were restored
+    reset_pbx($issue18);
+    issue('voip.domain.com', $issue18San);
+    save_acme_names('voip.domain.com', 'voip.corp.domain.com,failed.domain.com');
+    $output = renew();
+    check(
+        strpos($output, '--issue -d voip.domain.com -d voip.corp.domain.com') !== false
+            && strpos($output, 'failed.domain.com') === false,
+        "Names of a failed request are not renewed: $output"
+    );
+
+    // One domain: acme.sh saves "no" as additional names
+    reset_pbx(['domainName' => 'pbx.example.com']);
+    issue('pbx.example.com', 'DNS:pbx.example.com');
+    check(renew() === '' && count(Processes::$commands) === 1, 'Single domain is renewed');
 
     // acme.sh creates the .conf before the certificate is issued
     reset_pbx($issue18);

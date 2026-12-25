@@ -35,6 +35,8 @@ use MikoPBX\Core\System\Util;
 class AcmeHttpPort
 {
     private const LOCK_FILE = '/var/run/custom_modules/ModuleGetSsl/acme_port80.lock';
+    // Never deleted, unlike LOCK_FILE, so that all processes lock the same file
+    private const GUARD_FILE = '/var/run/custom_modules/ModuleGetSsl/acme_port80.guard';
     private const NGINX_ACME_CONF = '/etc/nginx/mikopbx/modules_servers/ModuleGetSsl_acme80.conf';
     private const MIN_OPEN_SECONDS = 300;
     private const FIREWALL_TOOLS = ['iptables', 'ip6tables'];
@@ -61,7 +63,13 @@ class AcmeHttpPort
      */
     public function openPort(array $identifiers, int $timeout): bool
     {
-        Util::mwMkdir(dirname(self::LOCK_FILE));
+        return self::synchronized(function () use ($identifiers, $timeout): bool {
+            return $this->takePort($identifiers, $timeout);
+        });
+    }
+
+    private function takePort(array $identifiers, int $timeout): bool
+    {
         $lockData = [
             'pid' => getmypid(),
             'time' => time(),
@@ -104,9 +112,33 @@ class AcmeHttpPort
      */
     public function closePort(): void
     {
-        $lockData = self::readLock();
-        if (($lockData['pid'] ?? 0) === getmypid()) {
-            $this->forceClosePort();
+        self::synchronized(function (): void {
+            $lockData = self::readLock();
+            if (($lockData['pid'] ?? 0) === getmypid()) {
+                $this->forceClosePort();
+            }
+        });
+    }
+
+    /**
+     * Runs the callback while no other process can open, take over or close the port.
+     *
+     * @return mixed the callback result
+     */
+    private static function synchronized(callable $callback)
+    {
+        Util::mwMkdir(dirname(self::GUARD_FILE));
+        // "e" keeps the descriptor away from child processes
+        $guard = fopen(self::GUARD_FILE, 'ce');
+        if ($guard === false) {
+            return $callback();
+        }
+        flock($guard, LOCK_EX);
+        try {
+            return $callback();
+        } finally {
+            flock($guard, LOCK_UN);
+            fclose($guard);
         }
     }
 
@@ -142,6 +174,17 @@ class AcmeHttpPort
      */
     public static function cleanupStale(): void
     {
+        if (!file_exists(self::LOCK_FILE)) {
+            return;
+        }
+        self::synchronized(static function (): void {
+            self::closeStalePort();
+        });
+    }
+
+    private static function closeStalePort(): void
+    {
+        // The owner may have closed the port while this process was waiting
         if (!file_exists(self::LOCK_FILE)) {
             return;
         }
